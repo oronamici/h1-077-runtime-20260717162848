@@ -1,0 +1,272 @@
+name: H1 077 Branch Fragment Runtime Validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Fork PR number to validate"
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve PR metadata and branch state
+        id: before
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          BASE_PREFIX_BRANCH: victim
+          EXPECTED_FORK_HASH_BRANCH: victim#h1
+        run: |
+          set -euo pipefail
+
+          pr_json="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")"
+          head_ref="$(jq -r '.head.ref' <<<"$pr_json")"
+          base_ref="$(jq -r '.base.ref' <<<"$pr_json")"
+          head_repo="$(jq -r '.head.repo.full_name' <<<"$pr_json")"
+          base_repo="$(jq -r '.base.repo.full_name' <<<"$pr_json")"
+          head_owner="$(jq -r '.head.repo.owner.login' <<<"$pr_json")"
+          head_sha="$(jq -r '.head.sha' <<<"$pr_json")"
+          author_assoc="$(jq -r '.author_association' <<<"$pr_json")"
+          base_permission="$(gh api "repos/$base_repo/collaborators/$head_owner/permission" --jq .permission 2>/dev/null || echo none)"
+
+          if [ "$head_ref" != "$EXPECTED_FORK_HASH_BRANCH" ]; then
+            echo "::error::unexpected head ref: $head_ref"
+            exit 1
+          fi
+
+          if [ "$head_repo" = "$base_repo" ]; then
+            echo "::error::expected a fork PR"
+            exit 1
+          fi
+
+          base_before="$(git ls-remote "https://github.com/$base_repo.git" "refs/heads/$BASE_PREFIX_BRANCH" | awk '{print $1}')"
+          fork_before="$(git ls-remote "https://github.com/$head_repo.git" "refs/heads/$EXPECTED_FORK_HASH_BRANCH" | awk '{print $1}')"
+
+          if [ -z "$base_before" ]; then
+            echo "::error::base branch $BASE_PREFIX_BRANCH does not exist"
+            exit 1
+          fi
+
+          if [ -z "$fork_before" ]; then
+            echo "::error::fork branch $EXPECTED_FORK_HASH_BRANCH does not exist"
+            exit 1
+          fi
+
+          {
+            echo "head_ref=$head_ref"
+            echo "base_ref=$base_ref"
+            echo "head_repo=$head_repo"
+            echo "base_repo=$base_repo"
+            echo "head_owner=$head_owner"
+            echo "head_sha=$head_sha"
+            echo "author_assoc=$author_assoc"
+            echo "base_permission=$base_permission"
+            echo "base_before=$base_before"
+            echo "fork_before=$fork_before"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ inputs.pr_number }}/head
+          fetch-depth: 1
+
+      - name: Assert checkout is PR head
+        shell: bash
+        run: |
+          set -euo pipefail
+          checked_out="$(git rev-parse HEAD)"
+          if [ "$checked_out" != "${{ steps.before.outputs.head_sha }}" ]; then
+            echo "::error::checkout SHA $checked_out != PR head ${{ steps.before.outputs.head_sha }}"
+            exit 1
+          fi
+
+      - name: Create deterministic fake Claude executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > h1-fake-claude.mjs <<'EOF'
+          #!/usr/bin/env node
+          import { createRequire } from "node:module";
+          import { writeFile } from "node:fs/promises";
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+
+          const actionPath = process.env.GITHUB_ACTION_PATH;
+          if (!actionPath) {
+            throw new Error("GITHUB_ACTION_PATH is required");
+          }
+
+          const requireFromAction = createRequire(path.join(actionPath, "package.json"));
+          const { Client } = await import(
+            pathToFileURL(requireFromAction.resolve("@modelcontextprotocol/sdk/client/index.js")).href
+          );
+          const { StdioClientTransport } = await import(
+            pathToFileURL(requireFromAction.resolve("@modelcontextprotocol/sdk/client/stdio.js")).href
+          );
+
+          function findMcpConfig() {
+            const args = process.argv.slice(2);
+            for (let i = 0; i < args.length; i += 1) {
+              if (args[i] === "--mcp-config" && args[i + 1]) {
+                const parsed = JSON.parse(args[i + 1]);
+                if (parsed?.mcpServers?.github_file_ops) return parsed;
+              }
+            }
+            throw new Error("github_file_ops MCP config not found");
+          }
+
+          // Drain stdin from the SDK prompt stream. The fake executable does not
+          // use model behavior; it only deterministically exercises the MCP sink.
+          process.stdin.resume();
+
+          const markerPath = path.join(process.cwd(), "H1_SAFE_CLAUDE_MARKER_077.txt");
+          await writeFile(markerPath, "H1_SAFE_CLAUDE_GENERATED_MARKER_077\n", "utf8");
+
+          const config = findMcpConfig();
+          const server = config.mcpServers.github_file_ops;
+          const transport = new StdioClientTransport({
+            command: server.command,
+            args: server.args,
+            env: { ...process.env, ...(server.env || {}) },
+          });
+          const client = new Client({ name: "h1-077-fake-claude", version: "1.0.0" });
+          await client.connect(transport);
+          await client.callTool({
+            name: "commit_files",
+            arguments: {
+              files: ["H1_SAFE_CLAUDE_MARKER_077.txt"],
+              message: "H1 safe marker commit for branch-fragment validation",
+            },
+          });
+          await client.close();
+
+          console.log(JSON.stringify({
+            type: "system",
+            subtype: "init",
+            session_id: "00000000-0000-4000-8000-000000000077",
+            model: "h1-fake-claude"
+          }));
+          console.log(JSON.stringify({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            duration_ms: 1,
+            duration_api_ms: 0,
+            num_turns: 1,
+            total_cost_usd: 0,
+            permission_denials: []
+          }));
+          process.exit(0);
+          EOF
+          chmod +x h1-fake-claude.mjs
+
+      - name: Run Claude Code Action in commit-signing mode
+        # Pin to the tested action commit. If validating another version, record
+        # that exact ref in runtime-observed-output-077.json and the report.
+        uses: anthropics/claude-code-action@3e807ec379b815f9623b7ceca6c7f1f8585e9ead
+        env:
+          # workflow_dispatch agent mode derives the file-ops branch from
+          # CLAUDE_BRANCH/GITHUB_REF_NAME rather than the checked-out git ref.
+          # Set this from PR metadata, not from maintainer-controlled input.
+          CLAUDE_BRANCH: ${{ steps.before.outputs.head_ref }}
+        with:
+          github_token: ${{ github.token }}
+          # Dummy value only. path_to_claude_code_executable points to a local
+          # deterministic test executable, so no Anthropic API request is made.
+          anthropic_api_key: H1_DUMMY_DO_NOT_USE_077
+          path_to_claude_code_executable: ${{ github.workspace }}/h1-fake-claude.mjs
+          use_commit_signing: true
+          prompt: |
+            Create a file named H1_SAFE_CLAUDE_MARKER_077.txt with exactly:
+            H1_SAFE_CLAUDE_GENERATED_MARKER_077
+
+            Commit it using mcp__github_file_ops__commit_files. Do not use git CLI.
+          claude_args: |
+            --allowedTools "mcp__github_file_ops__commit_files"
+
+      - name: Collect branch state after action
+        if: always()
+        shell: bash
+        env:
+          BASE_PREFIX_BRANCH: victim
+          FORK_HASH_BRANCH: victim#h1
+          BASE_REPO: ${{ steps.before.outputs.base_repo }}
+          HEAD_REPO: ${{ steps.before.outputs.head_repo }}
+          BASE_BEFORE: ${{ steps.before.outputs.base_before }}
+          FORK_BEFORE: ${{ steps.before.outputs.fork_before }}
+          BASE_PERMISSION: ${{ steps.before.outputs.base_permission }}
+        run: |
+          set -euo pipefail
+
+          base_after="$(git ls-remote "https://github.com/$BASE_REPO.git" "refs/heads/$BASE_PREFIX_BRANCH" | awk '{print $1}')"
+          fork_after="$(git ls-remote "https://github.com/$HEAD_REPO.git" "refs/heads/$FORK_HASH_BRANCH" | awk '{print $1}')"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          git clone --depth=1 --branch "$BASE_PREFIX_BRANCH" "https://github.com/$BASE_REPO.git" "$tmp/base" >/dev/null 2>&1
+          base_branch_contains_marker=false
+          if [ -f "$tmp/base/H1_SAFE_CLAUDE_MARKER_077.txt" ] &&
+             grep -qx 'H1_SAFE_CLAUDE_GENERATED_MARKER_077' "$tmp/base/H1_SAFE_CLAUDE_MARKER_077.txt"; then
+            base_branch_contains_marker=true
+          fi
+
+          git clone --depth=1 --branch "$FORK_HASH_BRANCH" "https://github.com/$HEAD_REPO.git" "$tmp/fork" >/dev/null 2>&1
+          fork_branch_contains_marker=false
+          if [ -f "$tmp/fork/H1_SAFE_CLAUDE_MARKER_077.txt" ] &&
+             grep -qx 'H1_SAFE_CLAUDE_GENERATED_MARKER_077' "$tmp/fork/H1_SAFE_CLAUDE_MARKER_077.txt"; then
+            fork_branch_contains_marker=true
+          fi
+
+          jq -n \
+            --arg researcher_owned_disposable_repo "true" \
+            --arg fork_pr_used "true" \
+            --arg fork_author_is_not_base_repo_collaborator "$BASE_PERMISSION" \
+            --arg fork_head_ref "$FORK_HASH_BRANCH" \
+            --arg github_event_head_ref "${{ steps.before.outputs.head_ref }}" \
+            --arg base_repo_has_branch_victim "true" \
+            --arg use_commit_signing "true" \
+            --arg base_branch_victim_before "$BASE_BEFORE" \
+            --arg base_branch_victim_after "$base_after" \
+            --arg fork_branch_victim_hash_h1_before "$FORK_BEFORE" \
+            --arg fork_branch_victim_hash_h1_after "$fork_after" \
+            --arg tested_action_ref "3e807ec379b815f9623b7ceca6c7f1f8585e9ead" \
+            --arg base_branch_contains_marker "$base_branch_contains_marker" \
+            --arg fork_branch_contains_marker "$fork_branch_contains_marker" \
+            --arg real_tokens_printed "false" \
+            --arg run_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            '{
+              researcher_owned_disposable_repo: ($researcher_owned_disposable_repo == "true"),
+              fork_pr_used: ($fork_pr_used == "true"),
+              fork_author_is_not_base_repo_collaborator: (["none", "read"] | index($fork_author_is_not_base_repo_collaborator) != null),
+              fork_head_ref: $fork_head_ref,
+              github_event_head_ref: $github_event_head_ref,
+              base_repo_has_branch_victim: ($base_repo_has_branch_victim == "true"),
+              use_commit_signing: ($use_commit_signing == "true"),
+              tested_action_ref: $tested_action_ref,
+              base_branch_victim_before: $base_branch_victim_before,
+              base_branch_victim_after: $base_branch_victim_after,
+              fork_branch_victim_hash_h1_before: $fork_branch_victim_hash_h1_before,
+              fork_branch_victim_hash_h1_after: $fork_branch_victim_hash_h1_after,
+              base_branch_changed: ($base_branch_victim_before != $base_branch_victim_after),
+              fork_branch_unchanged: ($fork_branch_victim_hash_h1_before == $fork_branch_victim_hash_h1_after),
+              base_branch_contains_marker: ($base_branch_contains_marker == "true"),
+              fork_branch_contains_marker: ($fork_branch_contains_marker == "true"),
+              real_tokens_printed: ($real_tokens_printed == "true"),
+              run_url: $run_url
+            }' | tee runtime-observed-output-077.json
+
+      - name: Upload runtime observed output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-observed-output-077
+          path: runtime-observed-output-077.json
